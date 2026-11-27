@@ -18,11 +18,11 @@
           {% if n.ntype == 'like' %}
             <strong>{% if actor %}<a href="/u/{{ actor.username }}">@{{ actor.username }}</a>{% else %}Someone{% endif %}</strong>
             liked your post
-            {% if post %}<span class="notif-post-preview">"{{ post.text[:50] }}…"</span>{% endif %}
+            {% if post %}<a href="{{ url_for('post_detail', post_id=post.id) }}" class="notif-post-preview">"{{ post.text | truncate(55) }}"</a>{% endif %}
           {% elif n.ntype == 'comment' %}
             <strong>{% if actor %}<a href="/u/{{ actor.username }}">@{{ actor.username }}</a>{% else %}Someone{% endif %}</strong>
             commented on your post
-            {% if post %}<span class="notif-post-preview">"{{ post.text[:50] }}…"</span>{% endif %}
+            {% if post %}<a href="{{ url_for('post_detail', post_id=post.id, _anchor='discussion') }}" class="notif-post-preview">"{{ post.text | truncate(55) }}"</a>{% endif %}
           {% elif n.ntype == 'follow' %}
             <strong>{% if actor %}<a href="/u/{{ actor.username }}">@{{ actor.username }}</a>{% else %}Someone{% endif %}</strong>
             started following you

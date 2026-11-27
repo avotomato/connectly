@@ -87,14 +87,6 @@ window.addEventListener('scroll', () => {
   }
 });
 
-// ─── Topic sidebar clicks ─────────────────────────────────────────────────────
-
-document.querySelectorAll('.topic-list li').forEach(li => {
-  li.addEventListener('click', () => {
-    send('topic_click', li.dataset.topic || li.textContent.trim(), '');
-  });
-});
-
 // ─── Mouse idle ──────────────────────────────────────────────────────────────
 
 let idleTimer = null;
@@ -111,6 +103,7 @@ const sessionStart = Date.now();
 // Poll every 30s and update the badge without a full page reload
 
 function refreshNotifBadge() {
+  if (document.hidden) return;
   fetch('/notifications/count')
     .then(r => r.json())
     .then(d => {
@@ -121,13 +114,17 @@ function refreshNotifBadge() {
         if (!badge) {
           badge = document.createElement('span');
           badge.className = 'notif-badge';
+          badge.setAttribute('aria-hidden', 'true');
           btn.appendChild(badge);
         }
         badge.textContent = d.count;
+        btn.setAttribute('aria-label', `Notifications, ${d.count} unread`);
       } else if (badge) {
         badge.remove();
+        btn.setAttribute('aria-label', 'Notifications');
       }
-    });
+    })
+    .catch(() => {});
 }
 
 setInterval(refreshNotifBadge, 30000);

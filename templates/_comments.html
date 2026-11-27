@@ -1,0 +1,22 @@
+{% if comments %}
+  <div class="comments-list">
+    {% for comment in comments %}
+    <div class="comment">
+      {% if comment.author_user %}
+        <a href="{{ url_for('user_profile', username=comment.author_user.username) }}"
+           class="comment-avatar" aria-label="Profile of {{ comment.author_user.username }}">{{ comment.author_user.avatar_emoji }}</a>
+      {% endif %}
+      <div class="comment-body">
+        {% if comment.author_user %}
+          <a href="{{ url_for('user_profile', username=comment.author_user.username) }}"
+             class="comment-author">@{{ comment.author_user.username }}</a>
+        {% endif %}
+        <span class="comment-text">{{ comment.text }}</span>
+        <time class="comment-time" datetime="{{ comment.created_at.isoformat() }}Z">{{ comment.created_at.strftime('%d %b, %H:%M') }}</time>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+{% else %}
+  <p class="empty-note">No comments yet.</p>
+{% endif %}

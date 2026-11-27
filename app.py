@@ -1,9 +1,14 @@
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify
+from flask import Flask, abort, render_template, request, redirect, url_for, session, jsonify
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime
+from datetime import datetime, timezone
+from secrets import compare_digest, token_urlsafe
 import json
+import math
 import os
+import re
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'connectly-demo-secret-2024')
@@ -86,6 +91,11 @@ class PostLike(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     __table_args__ = (db.UniqueConstraint('post_id', 'user_id'),)
 
+class PostBookmark(db.Model):
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), primary_key=True)
+    post_id = db.Column(db.Integer, db.ForeignKey('post.id'), primary_key=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
 class Comment(db.Model):
     id         = db.Column(db.Integer, primary_key=True)
     post_id    = db.Column(db.Integer, db.ForeignKey('post.id'), nullable=False)
@@ -109,6 +119,13 @@ class Event(db.Model):
     target     = db.Column(db.String(200))
     value      = db.Column(db.String(500))
     ts         = db.Column(db.DateTime, default=datetime.utcnow)
+
+FEED_INDEXES = (
+    db.Index('ix_post_feed_order', Post.created_at, Post.id),
+    db.Index('ix_post_topic_feed_order', Post.topic, Post.created_at, Post.id),
+    db.Index('ix_event_user_type', Event.user_id, Event.event_type),
+    db.Index('ix_comment_post_order', Comment.post_id, Comment.created_at, Comment.id),
+)
 
 # ---------------------------------------------------------------------------
 # Seed data — stored in DB on first run
@@ -302,7 +319,7 @@ def seed_posts():
 def current_user():
     if 'user_id' not in session:
         return None
-    return User.query.get(session['user_id'])
+    return db.session.get(User, session['user_id'])
 
 def unread_notification_count(user_id):
     return Notification.query.filter_by(user_id=user_id, read=False).count()
@@ -316,6 +333,10 @@ def index():
     if 'user_id' in session:
         return redirect(url_for('feed'))
     return redirect(url_for('login'))
+
+def auth_next_post():
+    destination = request.args.get('next', '')
+    return destination if re.fullmatch(r'/post/[0-9]+', destination) else None
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
@@ -351,9 +372,10 @@ def register():
             session['user_id']  = user.id
             session['username'] = user.username
             collect_ip(user)
-            return redirect(url_for('feed'))
+            return redirect(auth_next_post() or url_for('feed'))
 
-    return render_template('register.html', error=error, avatars=AVATAR_OPTIONS)
+    return render_template('register.html', error=error, avatars=AVATAR_OPTIONS,
+                           next_post=auth_next_post())
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
@@ -374,8 +396,8 @@ def login():
             session['user_id']  = user.id
             session['username'] = user.username
             collect_ip(user)
-            return redirect(url_for('feed'))
-    return render_template('login.html', error=error)
+            return redirect(auth_next_post() or url_for('feed'))
+    return render_template('login.html', error=error, next_post=auth_next_post())
 
 @app.route('/logout')
 def logout():
@@ -386,106 +408,224 @@ def logout():
 # Routes — Feed
 # ---------------------------------------------------------------------------
 
+FEED_PAGE_SIZE = 12
+FEED_MODES = {
+    'for-you': 'For you', 'latest': 'Latest', 'following': 'Following', 'saved': 'Saved',
+}
+POST_EVENT_WEIGHTS = {'like': 3, 'comment': 4, 'poll_vote': 2}
+INTEREST_EVENTS = (*POST_EVENT_WEIGHTS, 'view', 'topic_click', 'new_post')
+
+
 def compute_interest_scores(user_id):
-    """Return a dict {topic: score} built from the user's tracked events."""
-    events = Event.query.filter_by(user_id=user_id).all()
+    events = db.session.execute(
+        db.select(Event.event_type, Event.target, Event.value, db.func.count())
+        .where(Event.user_id == user_id, Event.event_type.in_(INTEREST_EVENTS))
+        .group_by(Event.event_type, Event.target, Event.value)
+    )
     scores = {}
-    for e in events:
-        topic = None
-        weight = 0
-        if e.event_type == 'like':
-            post = Post.query.get(int(e.target)) if e.target.isdigit() else None
-            if post:
-                topic, weight = post.topic or 'Other', 3
-        elif e.event_type == 'comment':
-            post = Post.query.get(int(e.target)) if e.target.isdigit() else None
-            if post:
-                topic, weight = post.topic or 'Other', 4
-        elif e.event_type == 'poll_vote':
-            post = Post.query.get(int(e.target)) if e.target.isdigit() else None
-            if post:
-                topic, weight = post.topic or 'Other', 2
-        elif e.event_type == 'view':
-            post = Post.query.get(int(e.target)) if e.target.isdigit() else None
-            if post:
-                secs = float(e.value) if e.value else 0
-                topic = post.topic or 'Other'
-                weight = 2 if secs >= 5 else 1
-        elif e.event_type == 'topic_click':
-            topic  = e.target
-            weight = 2
-        elif e.event_type == 'new_post':
-            topic, weight = e.value or 'Other', 3
-        if topic:
-            scores[topic] = scores.get(topic, 0) + weight
+    post_weights = {}
+    for kind, target, value, count in events:
+        if kind == 'topic_click' or kind == 'new_post':
+            topic = target if kind == 'topic_click' else value or 'Other'
+            if topic in TOPIC_EMOJIS:
+                scores[topic] = scores.get(topic, 0) + count * (2 if kind == 'topic_click' else 3)
+            continue
+
+        if not target or not target.isascii() or not target.isdecimal() or len(target) > 10:
+            continue
+        post_id = int(target)
+        if post_id > 2_147_483_647:
+            continue
+        weight = POST_EVENT_WEIGHTS.get(kind, 1)
+        if kind == 'view':
+            seconds = view_seconds(value)
+            weight += seconds >= 5
+        post_weights[post_id] = post_weights.get(post_id, 0) + weight * count
+
+    post_ids = list(post_weights)
+    for start in range(0, len(post_ids), 400):
+        for post_id, topic in db.session.execute(
+            db.select(Post.id, Post.topic).where(Post.id.in_(post_ids[start:start + 400]))
+        ):
+            topic = topic or 'Other'
+            scores[topic] = scores.get(topic, 0) + post_weights[post_id]
     return scores
 
-def rank_posts_for_user(posts, interest_scores):
-    """
-    Score each post, then sort descending.
-    New posts from followed users get a recency bonus.
-    A small random jitter keeps the feed from feeling completely static.
-    Returns (ranked_posts, top_topics) where top_topics is the top-3 list.
-    """
-    import random, math
-    total = sum(interest_scores.values()) or 1
-    # normalise scores to 0-1
-    norm = {t: s / total for t, s in interest_scores.items()}
 
-    def post_score(p):
-        base       = norm.get(p.topic or 'Other', 0) * 100
-        # slight recency boost (decay over ~7 days)
-        age_hours  = (datetime.utcnow() - p.created_at).total_seconds() / 3600
-        recency    = math.exp(-age_hours / 168)   # half-life ~7 days
-        jitter     = random.uniform(0, 8)
-        return base * 0.7 + recency * 15 + jitter
+def view_seconds(value):
+    try:
+        seconds = float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return seconds if math.isfinite(seconds) and seconds >= 0 else 0
 
-    has_signal = bool(interest_scores)
-    if has_signal:
-        ranked = sorted(posts, key=post_score, reverse=True)
-    else:
-        ranked = posts   # chronological for new users
 
-    top_topics = sorted(interest_scores.items(), key=lambda x: x[1], reverse=True)[:3]
-    return ranked, top_topics
+def feed_ranking(scores):
+    total = sum(scores.values())
+    topic_score = db.case(
+        {topic: 70.0 * scores.get(topic, 0) / total for topic in TOPIC_EMOJIS},
+        value=db.func.coalesce(Post.topic, 'Other'),
+        else_=0.0,
+    )
+    age = datetime.now(timezone.utc).timestamp() - db.extract('epoch', Post.created_at)
+    age = db.case((age < 0, 0), else_=age)
+    return topic_score + 15.0 / (1.0 + age / 604800.0)
+
+
+def post_card_data(posts, user_id):
+    post_ids = [post.id for post in posts]
+    if not post_ids:
+        return dict(like_counts={}, comment_counts={}, liked_ids=set(), saved_ids=set())
+
+    like_rows = db.session.execute(
+        db.select(
+            PostLike.post_id,
+            db.func.count(),
+            db.func.max(db.case((PostLike.user_id == user_id, 1), else_=0)),
+        )
+        .where(PostLike.post_id.in_(post_ids))
+        .group_by(PostLike.post_id)
+    ).all()
+    return dict(
+        like_counts={post_id: count for post_id, count, _ in like_rows},
+        liked_ids={post_id for post_id, _, liked in like_rows if liked},
+        comment_counts=dict(db.session.execute(
+            db.select(Comment.post_id, db.func.count())
+            .where(Comment.post_id.in_(post_ids))
+            .group_by(Comment.post_id)
+        ).all()),
+        saved_ids=set(db.session.scalars(
+            db.select(PostBookmark.post_id)
+            .where(PostBookmark.user_id == user_id, PostBookmark.post_id.in_(post_ids))
+        )),
+    )
+
+
+def discussion_comments(post_id):
+    return db.session.scalars(
+        db.select(Comment)
+        .options(joinedload(Comment.author_user))
+        .where(Comment.post_id == post_id)
+        .order_by(Comment.created_at, Comment.id)
+    ).all()
+
+
+@app.context_processor
+def contribute_form_token():
+    def form_token():
+        if 'form_token' not in session:
+            session['form_token'] = token_urlsafe(32)
+        return session['form_token']
+    return {'form_token': form_token}
+
+
+def check_form_token():
+    expected = session.get('form_token')
+    supplied = request.form.get('form_token', '')
+    if not expected or not compare_digest(expected.encode(), supplied.encode()):
+        abort(403)
 
 
 @app.route('/feed')
 def feed():
-    if 'user_id' not in session:
+    me = current_user()
+    if not me:
         return redirect(url_for('login'))
 
+    mode = request.args.get('mode', 'for-you')
+    if mode not in FEED_MODES:
+        mode = 'for-you'
+    topic = request.args.get('topic')
+    if topic not in TOPIC_EMOJIS:
+        topic = None
+    page = max(request.args.get('page', 1, type=int), 1)
+    if page > (2**63 - 1) // FEED_PAGE_SIZE:
+        abort(404)
+    followed_ids = db.select(Follow.followed_id).where(Follow.follower_id == me.id)
+
+    query = db.select(Post).options(joinedload(Post.author_user))
+    if topic == 'Other':
+        query = query.where(db.or_(Post.topic == topic, Post.topic.is_(None), Post.topic == ''))
+    elif topic:
+        query = query.where(Post.topic == topic)
+
+    scores = compute_interest_scores(me.id) if mode == 'for-you' else {}
+    if mode == 'following':
+        query = query.where(Post.author_id.in_(followed_ids))
+    elif mode == 'saved':
+        query = query.join(PostBookmark, Post.id == PostBookmark.post_id)
+        query = query.where(PostBookmark.user_id == me.id).order_by(PostBookmark.created_at.desc())
+    elif scores:
+        query = query.order_by(feed_ranking(scores).desc())
+
+    rows = db.session.scalars(
+        query.order_by(Post.created_at.desc(), Post.id.desc())
+        .offset((page - 1) * FEED_PAGE_SIZE).limit(FEED_PAGE_SIZE + 1)
+    ).all()
+    posts = rows[:FEED_PAGE_SIZE]
+    suggested = db.session.scalars(
+        db.select(User).where(User.id != me.id, ~User.id.in_(followed_ids))
+        .order_by(User.id.desc()).limit(5)
+    ).all()
+
+    return render_template(
+        'feed.html', me=me, posts=posts, suggested=suggested,
+        notif_count=unread_notification_count(me.id), topic_emojis=TOPIC_EMOJIS,
+        mode=mode, modes=FEED_MODES, topic=topic, page=page,
+        has_next=len(rows) > FEED_PAGE_SIZE,
+        top_topics=sorted(scores, key=lambda topic: (-scores[topic], topic))[:3],
+        **post_card_data(posts, me.id),
+    )
+
+
+@app.route('/post/<int:post_id>')
+def post_detail(post_id):
     me = current_user()
+    if not me:
+        return redirect(url_for('login', next=request.path))
+    post = db.get_or_404(Post, post_id, options=[joinedload(Post.author_user)])
+    return render_template(
+        'post_detail.html', post=post, me=me, comments=discussion_comments(post_id),
+        topic_emojis=TOPIC_EMOJIS, notif_count=unread_notification_count(me.id),
+        **post_card_data([post], me.id),
+    )
 
-    # fetch all posts (personalisation happens in Python, not SQL)
-    all_posts = Post.query.order_by(Post.created_at.desc()).all()
 
-    interest_scores            = compute_interest_scores(me.id)
-    posts, top_topics          = rank_posts_for_user(all_posts, interest_scores)
-    is_personalised            = bool(interest_scores)
+@app.route('/post/<int:post_id>/comments')
+def post_comments(post_id):
+    if not current_user():
+        abort(401)
+    db.get_or_404(Post, post_id)
+    return render_template('_comments.html', comments=discussion_comments(post_id))
 
-    # which post ids has the current user liked?
-    liked_ids = {pl.post_id for pl in PostLike.query.filter_by(user_id=me.id).all()}
 
-    # suggested users: not yet followed, not self, limit 5
-    followed_ids = {f.followed_id for f in Follow.query.filter_by(follower_id=me.id).all()}
-    suggested = User.query.filter(
-        User.id != me.id,
-        ~User.id.in_(followed_ids)
-    ).order_by(db.func.random()).limit(5).all()
+@app.route('/post/<int:post_id>/bookmark', methods=['POST'])
+def bookmark_post(post_id):
+    me = current_user()
+    if not me:
+        return redirect(url_for('login'))
+    check_form_token()
+    db.get_or_404(Post, post_id)
+    key = (me.id, post_id)
+    saved = request.form.get('saved')
+    bookmark = db.session.get(PostBookmark, key)
+    if saved == '1' and not bookmark:
+        db.session.add(PostBookmark(user_id=me.id, post_id=post_id))
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            if not db.session.get(PostBookmark, key):
+                raise
+    elif saved == '0' and bookmark:
+        db.session.delete(bookmark)
+        db.session.commit()
+    elif saved not in ('0', '1'):
+        abort(400)
 
-    notif_count = unread_notification_count(me.id)
-
-    return render_template('feed.html',
-                           me=me,
-                           posts=posts,
-                           liked_ids=liked_ids,
-                           suggested=suggested,
-                           notif_count=notif_count,
-                           topic_emojis=TOPIC_EMOJIS,
-                           topics=list(TOPIC_EMOJIS.keys()),
-                           is_personalised=is_personalised,
-                           top_topics=top_topics)
+    if request.accept_mimetypes.best == 'application/json':
+        return jsonify(ok=True, saved=saved == '1')
+    return redirect(url_for('post_detail', post_id=post_id), code=303)
 
 # ---------------------------------------------------------------------------
 # Routes — Posts
@@ -497,15 +637,18 @@ def new_post():
         return redirect(url_for('login'))
     text  = request.form.get('text', '').strip()
     topic = request.form.get('topic', 'Other').strip()
+    if topic not in TOPIC_EMOJIS:
+        topic = 'Other'
     if text:
         p = Post(author_id=session['user_id'], text=text[:500], topic=topic)
         db.session.add(p)
-        db.session.commit()
+        db.session.flush()
         # track
         ev = Event(user_id=session['user_id'], event_type='new_post',
                    target=str(p.id), value=topic)
         db.session.add(ev)
         db.session.commit()
+        return redirect(url_for('feed', mode='latest'), code=303)
     return redirect(url_for('feed'))
 
 @app.route('/post/<int:post_id>/like', methods=['POST'])
@@ -565,28 +708,28 @@ def vote_poll(post_id):
     return jsonify({'ok': True, 'votes': votes, 'percentages': percentages, 'total': total})
 
 
+@app.route('/post/<int:post_id>/comment', methods=['POST'])
 def add_comment(post_id):
-    if 'user_id' not in session:
+    me = current_user()
+    if not me:
         return redirect(url_for('login'))
-    me   = current_user()
-    post = Post.query.get_or_404(post_id)
+    check_form_token()
+    post = db.get_or_404(Post, post_id)
     text = request.form.get('text', '').strip()
     if text:
         c = Comment(post_id=post_id, author_id=me.id, text=text[:300])
         db.session.add(c)
-        db.session.commit()
         # notify post author
         if post.author_id and post.author_id != me.id:
             notif = Notification(user_id=post.author_id, actor_id=me.id,
                                  ntype='comment', post_id=post_id)
             db.session.add(notif)
-            db.session.commit()
         # track
         ev = Event(user_id=me.id, event_type='comment', target=str(post_id),
                    value=post.topic or '')
         db.session.add(ev)
         db.session.commit()
-    return redirect(url_for('feed') + f'#post-{post_id}')
+    return redirect(url_for('post_detail', post_id=post_id, _anchor='discussion'), code=303)
 
 # ---------------------------------------------------------------------------
 # Routes — Follow
@@ -727,7 +870,7 @@ def mydata():
         elif e.event_type == 'view':
             post = Post.query.get(int(e.target)) if e.target.isdigit() else None
             if post:
-                secs = float(e.value) if e.value else 0
+                secs = view_seconds(e.value)
                 total_time += secs
                 t = post.topic or 'Other'
                 topic_counts[t] = topic_counts.get(t, 0) + (1 if secs < 5 else 2)
@@ -842,6 +985,8 @@ def init_db():
     os.makedirs(os.path.join(BASE_DIR, 'data'), exist_ok=True)
     with app.app_context():
         db.create_all()
+        for index in FEED_INDEXES:
+            index.create(bind=db.engine, checkfirst=True)
         seed_posts()
 
 init_db()

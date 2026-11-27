@@ -1,22 +1,22 @@
 {# Reusable navbar — include with {% include 'navbar.html' %} #}
-<nav class="navbar">
+<nav class="navbar" aria-label="Main navigation">
   <div class="nav-brand">
-    <a href="/feed"><span class="brand-icon">🔗</span><span class="brand-name">Connectly</span></a>
+    <a href="{{ url_for('feed') }}"><span class="brand-icon" aria-hidden="true">C</span><span class="brand-name">Connectly</span></a>
   </div>
   <div class="nav-actions">
-    <a href="/mydata" class="btn-reveal">👁 See Your Profile</a>
+    <a href="{{ url_for('mydata') }}" class="btn-reveal">Your data</a>
 
-    <a href="/notifications" class="notif-btn" title="Notifications">
-      🔔
+    <a href="{{ url_for('notifications') }}" class="notif-btn" aria-label="Notifications{{ ', ' ~ notif_count ~ ' unread' if notif_count else '' }}">
+      <span aria-hidden="true">🔔</span>
       {% if notif_count and notif_count > 0 %}
-        <span class="notif-badge">{{ notif_count }}</span>
+        <span class="notif-badge" aria-hidden="true">{{ notif_count }}</span>
       {% endif %}
     </a>
 
-    <a href="/u/{{ me.username }}" class="nav-avatar" title="Your profile">
-      {{ me.avatar_emoji }}
+    <a href="{{ url_for('user_profile', username=me.username) }}" class="nav-avatar" aria-label="Your profile">
+      <span aria-hidden="true">{{ me.avatar_emoji }}</span>
     </a>
 
-    <a href="/logout" class="nav-logout">Log out</a>
+    <a href="{{ url_for('logout') }}" class="nav-logout">Log out</a>
   </div>
 </nav>

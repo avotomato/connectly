@@ -1,0 +1,111 @@
+{% set like_count = like_counts.get(post.id, 0) + (post.seed_likes or 0) %}
+{% set comment_count = comment_counts.get(post.id, 0) %}
+{% set is_liked = post.id in liked_ids %}
+{% set is_saved = post.id in saved_ids %}
+{% set post_topic = post.topic or "Other" %}
+{% set display_name = post.author_user.username if post.author_user else post.seed_author %}
+{% set display_avatar = post.author_user.avatar_emoji if post.author_user else post.seed_avatar %}
+
+<article class="post-card" id="post-{{ post.id }}" data-post-id="{{ post.id }}" data-topic="{{ post.topic }}">
+  <div class="post-header">
+    {% if post.author_user %}
+      <a href="{{ url_for('user_profile', username=post.author_user.username) }}" class="post-avatar-link" aria-label="Profile of {{ display_name }}">
+        <span class="post-avatar" aria-hidden="true">{{ display_avatar }}</span>
+      </a>
+      <div class="post-meta">
+        <a href="{{ url_for('user_profile', username=post.author_user.username) }}" class="post-author">@{{ display_name }}</a>
+        {% if post.author_user.full_name %}
+          <span class="post-fullname">{{ post.author_user.full_name }}</span>
+        {% endif %}
+      </div>
+    {% else %}
+      <span class="post-avatar" aria-hidden="true">{{ display_avatar }}</span>
+      <div class="post-meta">
+        <span class="post-author">{{ display_name }}</span>
+      </div>
+    {% endif %}
+    <span class="post-topic-badge">{{ topic_emojis.get(post_topic, '💬') }} {{ post_topic }}</span>
+    <a class="post-time" href="{{ url_for('post_detail', post_id=post.id) }}">
+      <time datetime="{{ post.created_at.isoformat() }}Z">{{ post.created_at.strftime('%d %b, %H:%M') }}</time>
+    </a>
+  </div>
+
+  <p class="post-text">{{ post.text }}</p>
+
+  {% if post.post_type == 'image' and post.image_url %}
+  <div class="post-image-wrap">
+    <img src="{{ post.image_url }}" alt="Post image" class="post-image" loading="lazy" decoding="async" />
+  </div>
+  {% endif %}
+
+  {% if post.post_type == 'link' and post.link_url %}
+  <a href="{{ post.link_url }}" target="_blank" rel="noopener noreferrer" class="link-preview">
+    <div class="link-preview-body">
+      <span class="link-domain">🔗 {{ post.link_domain }}</span>
+      <span class="link-title">{{ post.link_title }}</span>
+    </div>
+    <span class="link-arrow">↗</span>
+  </a>
+  {% endif %}
+
+  {% if post.post_type == 'poll' and post.poll_options %}
+  {% set options = post.poll_options | from_json %}
+  {% set votes = (post.poll_votes or '{}') | from_json %}
+  {% set total_votes = votes.values() | sum %}
+  <div class="poll-block" id="poll-{{ post.id }}">
+    <p class="poll-question">{{ post.poll_question }}</p>
+    <div class="poll-options">
+      {% for opt in options %}
+      {% set idx = loop.index0 | string %}
+      {% set v = votes.get(idx, 0) %}
+      {% set pct = ((v / total_votes * 100) | round | int) if total_votes > 0 else 0 %}
+      <button type="button" class="poll-option" data-poll-url="{{ url_for('vote_poll', post_id=post.id) }}"
+              data-option="{{ loop.index0 }}">
+        <span class="poll-option-text">{{ opt }}</span>
+        <span class="poll-bar-wrap">
+          <span class="poll-bar-fill" style="width: {{ pct }}%"></span>
+        </span>
+        <span class="poll-pct">{{ pct }}%</span>
+      </button>
+      {% endfor %}
+    </div>
+    <p class="poll-total">{{ total_votes | int }} votes</p>
+  </div>
+  {% endif %}
+
+  <div class="post-actions">
+    <button type="button" class="btn-like{% if is_liked %} liked{% endif %}"
+            aria-label="Like ({{ like_count }})" aria-pressed="{{ 'true' if is_liked else 'false' }}"
+            data-like-url="{{ url_for('like_post', post_id=post.id) }}">
+      <span class="like-icon" aria-hidden="true">{{ '♥' if is_liked else '♡' }}</span>
+      <span class="like-count">{{ like_count }}</span>
+    </button>
+    <a class="btn-comment-toggle" href="{{ url_for('post_detail', post_id=post.id, _anchor='discussion') }}"
+       {% if comments is not defined %}data-open-discussion{% endif %}>
+      Comments <span>{{ comment_count }}</span>
+    </a>
+    <form method="post" action="{{ url_for('bookmark_post', post_id=post.id) }}" class="bookmark-form">
+      <input type="hidden" name="form_token" value="{{ form_token() }}">
+      <input type="hidden" name="saved" value="{{ '0' if is_saved else '1' }}">
+      <button type="submit" class="btn-bookmark" aria-label="Save post" aria-pressed="{{ 'true' if is_saved else 'false' }}">
+        <span class="bookmark-icon" aria-hidden="true"></span>
+        <span class="bookmark-label">{{ 'Saved' if is_saved else 'Save' }}</span>
+      </button>
+    </form>
+    <button type="button" class="btn-share" data-share-url="{{ url_for('post_detail', post_id=post.id) }}">Share</button>
+  </div>
+  <p class="action-status" role="status"></p>
+
+  {% if comments is defined %}
+    <section class="comments-section" id="discussion" aria-labelledby="discussion-title">
+      <h2 id="discussion-title">Discussion</h2>
+      {% include '_comments.html' %}
+      {% include '_comment_form.html' %}
+    </section>
+  {% else %}
+    <section class="comments-section" id="discussion-{{ post.id }}" hidden aria-label="Discussion">
+      <div class="comment-results" data-url="{{ url_for('post_comments', post_id=post.id) }}" aria-live="polite"></div>
+      {% include '_comment_form.html' %}
+    </section>
+  {% endif %}
+</article>

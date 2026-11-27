@@ -1,0 +1,6 @@
+<form method="post" action="{{ url_for('add_comment', post_id=post.id) }}" class="comment-form">
+  <input type="hidden" name="form_token" value="{{ form_token() }}">
+  <span class="comment-me-avatar" aria-hidden="true">{{ me.avatar_emoji }}</span>
+  <input type="text" name="text" aria-label="Comment text" placeholder="Write a comment…" maxlength="300" required>
+  <button type="submit">Send</button>
+</form>
